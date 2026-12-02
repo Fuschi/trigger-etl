@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS smartwatchlow_tidy (   -- Preserve a compatible exist
       )
     ),
   CONSTRAINT chk_smartwatchlow_tidy_bodytemp
-    CHECK (bodytemp IS NULL OR bodytemp BETWEEN 32 AND 42),
+    CHECK (bodytemp IS NULL OR bodytemp BETWEEN 35.5 AND 41),
   CONSTRAINT chk_smartwatchlow_tidy_skintemp
     CHECK (skintemp IS NULL OR skintemp BETWEEN 20 AND 42)
 ) ENGINE = InnoDB;                                 -- Participant batches and increments are transactional.
@@ -436,7 +436,7 @@ main: BEGIN                                        -- Open a named procedure blo
           THEN GREATEST(bphigh, bplow) ELSE NULL END AS bphigh,
         CASE WHEN bphigh > 0 AND bplow > 0
           THEN LEAST(bphigh, bplow) ELSE NULL END AS bplow,
-        CASE WHEN mapped_bodytemp BETWEEN 32 AND 42 THEN mapped_bodytemp ELSE NULL END AS bodytemp,
+        CASE WHEN mapped_bodytemp BETWEEN 35.5 AND 41 THEN mapped_bodytemp ELSE NULL END AS bodytemp,
         CASE WHEN mapped_skintemp BETWEEN 20 AND 42 THEN mapped_skintemp ELSE NULL END AS skintemp
       FROM mapped_values
     ),
