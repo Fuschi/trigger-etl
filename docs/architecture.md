@@ -1,8 +1,7 @@
 # Architecture
 
-The ETL uses one table and one parameterless `etl_<table>()` procedure per output.
-Definitions live in [`etl/sql/`](../etl/sql/). Raw and `user_<stream>` mapping
-tables are read only; only ETL outputs are replaced.
+One output table and one parameterless `etl_<table>()` procedure per SQL file
+in [`etl/sql/`](../etl/sql/). Raw and mapping tables are read only.
 
 | Layer | Primary key | Refresh |
 |---|---|---|
@@ -12,52 +11,49 @@ tables are read only; only ETL outputs are replaced.
 | Hourly | `(userId, hour_ts)` | Full transactional replacement |
 | Daily | `(userId, date)` | Full transactional replacement |
 
-Event times without an offset are interpreted as UTC by convention.
-Raw `created_at` is read in UTC as ingestion time. Sleep uses a raw reference
-date whose start-night or wake-up meaning remains unresolved.
+Event timestamps without offsets are interpreted as UTC. Raw `created_at` is
+UTC ingestion time. Sleep uses its raw reference date.
 
 ## Tidy refresh
 
-Each call freezes its raw maximum `created_at`. Incremental selection uses
-`created_at >= MAX(tidy.created_at)` and rebuilds complete affected keys from
-raw history up to that cutoff:
+Each call freezes its maximum raw `created_at`. Incremental selection uses
+`created_at >= MAX(tidy.created_at)` and reconstructs affected keys up to the
+frozen cutoff:
 
 | Stream | Rebuilt scope |
 |---|---|
 | GPS, MyAir, SmartwatchHigh | Participant-minutes |
-| SmartwatchLow | Complete participant-days, because the provisional temperature-channel classification is daily |
+| SmartwatchLow | Complete participant-days (daily temperature mapping) |
 | Sleep | Participant/reference-date pairs |
 
-The inclusive boundary catches later arrivals with the same timestamp, but
-repeats some work even without new uploads. Older ingestion timestamps and
-mapping-only changes are not detected; excluded uploads may be reconsidered.
-Each stream has its own cutoff: a run is not a simultaneous cross-stream snapshot.
+The inclusive watermark catches later arrivals at the same timestamp, but
+repeats some work. Older ingestion timestamps and mapping-only changes are not
+detected. Excluded uploads may be reconsidered. Cutoffs differ by stream;
+a run is not a simultaneous cross-stream snapshot.
 
 ## Transactions and diagnostics
 
-GPS and Sleep tidy, all tidy increments, and all aggregates use transactional
-replacement. MyAir and smartwatch full builds commit per participant to bound
-lock usage; ordinary SQL errors trigger cleanup of partial output.
+GPS/Sleep tidy, all increments and all aggregates use transactional replacement.
+MyAir and smartwatch full builds commit per participant; handled SQL errors
+clean up partial full-build output.
 
-**After a crash or forced disconnection during a batched full build, partial
-output must be explicitly emptied before retrying.** A non-empty table selects
-incremental mode. Any deliberate full rebuild also requires emptying its target.
-Confirm the exact database and managed table before that operation.
+**After an interrupted batched full build, empty its partial target before
+retrying.** A non-empty tidy table selects incremental mode. Confirm the
+managed target before destructive operations.
 
-Every procedure returns timing and source, deleted, inserted and final row
-counts, plus the affected time scope. Empty tidy output is an error in either
-mode; incremental validation precedes commit. Aggregates reject empty sources
-and check expected output counts before commit. There is no persistent run log.
-
-Data rules: [tidy cleaning](tidy-cleaning.md) and [aggregations](aggregations.md).
-Execution and recovery: [install and run](install-etl.md).
+Procedures return timing and row counts; empty tidy output is an error.
+Aggregates reject empty sources and verify expected output counts before commit.
+There is no persistent ETL audit table.
 
 ## Updating the ETL
 
-Install raw `recordedUserId` before the updated procedures. For NULL IDs,
-tidy uses the unique legacy device mapping. Deduplication includes `userId`.
+Raw tables require `recordedUserId`; NULL uses the unique legacy device mapping.
+Loading SQL replaces procedures but does not migrate existing table constraints.
+Incremental refreshes do not apply changed rules to all history. For a mapping
+or selection change, rebuild affected tidy history and downstream layers. For
+a stricter cell-only validity rule, a controlled historical update may suffice
+if row selection is intentionally preserved; future rebuilds can remove rows
+with no usable measurements. Migrate affected CHECK constraints separately.
 
-Rebuild all five tidy outputs and their aggregates to apply the changes to
-history. Confirm the database and managed tables first. Recreate MyAir tidy
-or update its CHECK constraints: `CREATE TABLE IF NOT EXISTS` does not alter
-existing constraints. Incremental runs alone leave older rows unchanged.
+See [installation and recovery](install-etl.md), [tidy cleaning](tidy-cleaning.md)
+and [aggregations](aggregations.md).

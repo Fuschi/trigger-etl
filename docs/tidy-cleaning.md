@@ -1,159 +1,122 @@
 # Tidy cleaning
 
-Tidy retains one usable, unambiguous observation per analytical key. Discarded
-values and rows remain recoverable from immutable raw tables.
+Tidy retains one usable, unambiguous observation per analytical key. Raw data
+remains unchanged. Rules below describe the SQL, not clinical or study-inclusion
+criteria. See [devices](devices.md) for units and hardware specifications,
+and [sensor corrections](sensor-corrections.md) for evidence and uncertainty.
 
 ## Output contract
 
-| Streams | Key | Retained technical columns |
+| Streams | Key | Technical columns |
 |---|---|---|
 | GPS, MyAir, SmartwatchLow, SmartwatchHigh | `(userId, minute_ts)` | `bucket_5min`, `event_ts`, `created_at`, `deviceId`, `firmware` |
 | Sleep | `(userId, date)` | `created_at`, `deviceId`, `firmware` |
 
-Sensor minutes floor event timestamps to the minute; five-minute timestamps
-floor them to multiples of five. UTC is the project convention.
-Raw calendar components are omitted; Sleep derives `date` from them and drops
-unreliable clock components. Retained measurements are listed below.
-
-Each raw table requires nullable `recordedUserId`. Tidy uses it when present;
-otherwise it uses a unique `user_<stream>(deviceId, userId)` mapping.
-Output `userId` is the resolved participant.
-Sensor sources require `event_ts` as `DATETIME` and `created_at` as `TIMESTAMP`;
-Sleep constructs a valid date from `year`, `month`, `day`.
-`deviceId` and `firmware` are provenance, not participant-level keys.
+Sensor `event_ts` (DATETIME) floors to UTC minute and five-minute boundaries;
+`created_at` (TIMESTAMP) is ingestion time. Sleep derives its date from valid
+raw year/month/day; unreliable clock components are omitted.
 
 ## Sensor exclusions
 
-| Rule | Selection or exclusion |
+| Stage | Rule |
 |---|---|
-| Required fields | Reject missing/blank device or firmware, missing event time or ingestion time. |
-| Exact event | Key: `(userId, deviceId, firmware, event_ts)`. Select earliest `created_at`; ignore later uploads. |
-| Equal copies | Collapse identical retained payloads at that earliest time. |
-| Conflicting copies | Reject the event if earliest payloads disagree, before value cleaning. |
-| Device-minute ambiguity | Reject multiple remaining events for `(userId, deviceId, firmware, minute_ts)`. |
-| Measurement cleaning | Apply the rules below; reject rows with no usable measurement. GPS requires valid paired coordinates. |
-| Participant binding | Use `recordedUserId`; for NULL IDs require a unique legacy mapping. |
-| Participant-minute ambiguity | Reject minutes containing multiple remaining usable device/firmware candidates. |
-
-Participant attribution precedes deduplication. Ambiguous legacy mappings
-exclude only rows with NULL `recordedUserId`; see [refresh limits](architecture.md#tidy-refresh).
+| Participant binding | Use `recordedUserId`; for NULL require a unique legacy `user_<stream>(deviceId, userId)` mapping. |
+| Required fields | Reject missing/blank device or firmware, missing event/ingestion time. |
+| Exact event | For `(userId, deviceId, firmware, event_ts)`, retain earliest `created_at`. |
+| Equal/conflicting copies | Collapse identical earliest payloads; reject conflicting earliest payloads before cleaning. |
+| Device-minute | Reject multiple events for `(userId, deviceId, firmware, minute_ts)`. |
+| Measurement cleaning | Apply rules below; reject rows with no usable measurements (GPS requires valid coordinate pair). |
+| Participant-minute | Reject multiple remaining usable device/firmware candidates. |
 
 ## Measurements
 
-For supplier confirmations and unresolved calibration, see
-[sensor corrections](sensor-corrections.md). Technical bounds below are
-distinguished from corrections confirmed by the supplier.
-
-Unless stated otherwise, an invalid value becomes `NULL`, preserving other
-usable measurements in the row. These are technical rules, not clinical filters.
+Ranges are inclusive. An invalid measurement becomes `NULL` unless otherwise
+specified. Technical sentinels, supplier bounds and study-derived limits are
+distinct; their rationale is documented in [sensor corrections](sensor-corrections.md).
 
 ### GPS
 
 | Fields | Rule | Unit |
 |---|---|---|
-| `longitude`, `latitude` | Both required; longitude −180…180 and latitude −90…90. Otherwise reject row. | Decimal degrees |
-| `accuracy` | Copied unchanged, including zero/negative values; raw and tidy are `NOT NULL`. | Reported metres |
+| `longitude`, `latitude` | Both required; −180…180 and −90…90 respectively; otherwise reject row | degrees |
+| `accuracy` | Copied unchanged, including zero/negative values; NOT NULL | reported m |
 
-No geographic, speed or maximum-accuracy filter is applied. Accuracy counts
-measure presence, not position quality.
-[SQL](../etl/sql/gps_tidy.sql).
+No geographic, speed or accuracy filter. [SQL](../etl/sql/gps_tidy.sql).
 
 ### MyAir
 
-| Fields | Retained values | Unit / rationale |
+| Fields | Rule | Unit |
 |---|---|---|
-| `pm1`, `pm25`, `pm10` | 0…500 inclusive | µg/m³; confirmed device range |
-| `pc03`, `pc05`, `pc1`, `pc25`, `pc5`, `pc10` | All three PM must be valid; retain PC 0…65534 | Historical count/dL; excludes technical sentinel 65535 |
-| `temperature` | Unchanged | Recorded scale; unit/range unresolved |
-| `humidity` | 0…100 | Relative humidity, % |
-| `pressure` | 300…1100 | hPa; observed violations were 65535 |
-| `sound` | Raw 0…1400 inclusive, then divide by 10 | dB; provisional ceiling 140 |
-| `uvb` | Raw 0…6552, then divide by 100 | UV index; excludes raw sentinel 6553 |
-| `light` | ≥0, unchanged | Lux; observed saturation plateau 18905 is retained |
+| `pm1`, `pm25`, `pm10` | 0…500 independently | µg/m³ |
+| `pc03`, `pc05`, `pc1`, `pc25`, `pc5`, `pc10` | Require all three PM valid; retain 0…65534 (exclude 65535) | particles/0.1 L |
+| `temperature` | Unchanged; no heating correction | °C |
+| `humidity` | 0…100 | % RH |
+| `pressure` | 300…1100 (exclude 65535) | hPa |
+| `sound` | Raw 0…1400, divide by 10; ceiling provisional | dB |
+| `uvb` | Raw 0…6552, divide by 100; exclude 6553 | UV index |
+| `light` | ≥0, unchanged; observed plateau 18905 retained | lux |
 
-Supplier emails (24–29 September 2026) confirm PM bounds and sound/UV scales.
-If any PM is invalid or missing, all PC values become NULL. Valid PM values
-remain independent; existing PC bounds exclude sentinel 65535.
-The 140 dB sound ceiling is provisional and excludes raw 1792 (179.2 dB).
-Calibration formulas have not been incorporated into the ETL; no
-temperature/humidity or angle-dependent light/UV correction is applied.
-The email refers to a calibration attachment; see
-[calibration status](sensor-corrections.md#calibration-still-unresolved).
-
+No additional calibration or PC plateau exclusion in the reviewed SQL.
 [SQL](../etl/sql/myair_tidy.sql).
 
 ### SmartwatchLow
 
-| Fields | Rule | Unit / interpretation |
+| Fields | Rule | Unit |
 |---|---|---|
-| `step`, `cal` | Retain ≥0; no upper cutoff | Reported activity values; calorie unit unresolved |
-| `bphigh`, `bplow` | Both must be positive; store greater then lower value, otherwise both `NULL` | Presumed mmHg; corrects firmware-specific reversal |
-| `bodytemp` | Supplier mapping from raw `skintemp`, with provisional daily reversal; retain 32–42 inclusive | Body temperature; unit/range unresolved |
-| `skintemp` | Supplier mapping from raw `bodytemp`, with provisional daily reversal; retain 20–42 inclusive | Skin temperature; unit/range unresolved |
+| `step`, `cal` | ≥0; no upper cutoff | reported steps/calories |
+| `bphigh`, `bplow` | Both positive; store greater/lower respectively, otherwise both NULL | mmHg |
+| `bodytemp` | Apply dynamic label mapping, then retain 35.5…41 | °C |
+| `skintemp` | Apply dynamic label mapping, then retain 20…42 | °C |
 
-The supplier's initial temperature mapping is swapped (29 September 2026).
-A provisional daily classifier can reverse that mapping for apparent intermittent
-channel swaps, before bounds are applied; see [sensor corrections](sensor-corrections.md#provisional-correction-of-intermittent-temperature-channel-swaps).
-Zeros become NULL. The temperature bounds are operational study filters assuming °C,
-not supplier-validated limits. Units remain unconfirmed by the supplier. Invalid temperatures become
-NULL independently, preserving other usable measurements. Rebuild SmartwatchLow
-tidy and its aggregates to apply these filters to history; existing tables need
-a separate constraint migration or recreation to acquire the new CHECK constraints.
-
-Steps and calories repeat within five-minute periods. Their exact semantics
-remain unresolved; aggregations use means, never sums of minute copies.
+Mapping uses the default supplier reversal plus a provisional daily classifier
+([details](sensor-corrections.md#provisional-correction-of-intermittent-temperature-channel-swaps)).
+The body bound reflects clinical feedback; both bounds are operational, not
+supplier-validated. Skin and body values are filtered independently. Step/cal
+repeat within five-minute periods; aggregates use means, not sums of minute copies.
 [SQL](../etl/sql/smartwatchlow_tidy.sql).
 
 ### SmartwatchHigh
 
-| Field | Retained values | Unit / interpretation |
+| Field | Rule | Unit |
 |---|---|---|
-| `heartrate` | >0 | Beats/minute; zero unavailable, no upper cutoff |
-| `oxygens` | 1…100 | Saturation, %; zero unavailable |
-| `breathrate` | 1…100 | Breaths/minute; excludes −1, 0, 255 |
-| `sleeprate` | Integer codes 0…4 | Categorical; −1 unavailable, stage labels unresolved |
+| `heartrate` | >0; no upper cutoff | beats/min |
+| `oxygens` | 1…100; zero unavailable | % |
+| `breathrate` | 1…100; exclude −1, 0, 255 | breaths/min |
+| `sleeprate` | Integer 0…4; exclude −1 | categorical; labels unresolved |
 
-Sleep code 0 is retained. Firmware `03.05.03` provides breathing rate but no
-sleep state in the profiled snapshot; `03.05.03-6549` shows the reverse.
-This difference is measurement availability, not a physiological change.
-[SQL](../etl/sql/smartwatchhigh_tidy.sql).
+Profiled firmware `03.05.03` provides breathing rate but no sleep state;
+`03.05.03-6549` shows the reverse. D7.7 sleep-state definitions are not assumed
+to map directly onto `sleeprate`. [SQL](../etl/sql/smartwatchhigh_tidy.sql).
 
 ### Sleep
 
-Require a valid calendar date, non-blank device/firmware, ingestion time and
-unambiguous participant binding. For `(userId, deviceId, firmware, date)`, select the
-**latest** upload, collapse equal copies and reject conflicting final payloads.
-After cleaning, reject participant-dates with multiple remaining candidates.
+Require valid date, device/firmware, ingestion time and participant binding.
+For `(userId, deviceId, firmware, date)`, retain the **latest** upload, collapse
+identical copies and reject conflicting final payloads. After cleaning, reject
+participant-dates with multiple usable candidates.
 
-| Fields | Rule | Unit / interpretation |
+| Fields | Rule | Unit / meaning |
 |---|---|---|
-| `sleepduration` | 1…1440 | Apparent minutes; total includes `awake` |
-| `awake`, `remsleep`, `lightsleep`, `deepsleep` | 0…1440 | Apparent minutes; zero is valid |
-| `sleepquality` | 1…5; otherwise `NULL` | Ordinal code |
-| `insomnia`, `fallsleepefficiency` | ≥0; otherwise `NULL` | Unresolved codes/values; not assumed to be durations or percentages |
+| `sleepduration` | 1…1440 | minutes; includes `awake` in recorded identity |
+| `awake`, `remsleep`, `lightsleep`, `deepsleep` | 0…1440 | minutes |
+| `sleepquality` | 1…5 | ordinal; 5 best per D7.7 |
+| `insomnia`, `fallsleepefficiency` | ≥0 | reported minutes; precise semantics unresolved |
 
-Reject the whole row unless
-`sleepduration = awake + remsleep + lightsleep + deepsleep` and all duration
-bounds hold. `date` is the raw reference date, not an established sleep-start
-or wake-up date. Sleep has no further aggregate layers.
-[SQL](../etl/sql/sleep_tidy.sql).
+Reject row unless `sleepduration = awake + remsleep + lightsleep + deepsleep`
+and all duration bounds hold. `date` is the raw reference date, not an established
+sleep-start or wake-up date. No additional aggregates. [SQL](../etl/sql/sleep_tidy.sql).
 
 ## Evidence and row loss
 
-Historical primary-source profiles support these decisions; counts describe
-those snapshots, not current output or runtime assertions.
+Historical profiles (not current output counts):
 
-| Profile | Raw rows | Main evidence |
+| Profile | Raw rows | Evidence |
 |---|---:|---|
-| MyAir, 2026-08-24 | 54,451,379 | 12,613 invalid cells across 11,647 rows; no row lost solely to value cleaning. |
-| SmartwatchLow, 2026-08-25 | 24,578,044 | Step/cal constant in 99.997%/99.998% of multi-reading five-minute buckets; pressure reversal follows firmware. |
-| SmartwatchHigh, 2026-08-25 | 50,742,165 | Sleep code 0 occurs mainly at night; firmware availability differs. |
-| Sleep, 2026-08-31 | 23,945 | All duration identities hold; 40 of 4,059 device/firmware/dates have revised payloads, supporting latest-upload selection. |
+| MyAir, 2026-08-24 | 54,451,379 | 12,613 invalid cells in 11,647 rows; no row lost solely to value cleaning under the then-current rules |
+| SmartwatchLow, 2026-08-25 | 24,578,044 | Step/cal constant in 99.997%/99.998% of multi-reading five-minute buckets; pressure reversal by firmware |
+| SmartwatchHigh, 2026-08-25 | 50,742,165 | Code 0 mainly at night; firmware availability differs |
+| Sleep, 2026-08-31 | 23,945 | Duration identities hold; 40 of 4,059 device/firmware/dates revised |
 
-Routine summaries report source rows in the processed scope and the final
-count of the entire tidy table; these are not directly comparable in increments.
-Per-rule losses require focused validation: count missing keys, later/equal
-copies, conflicting events, ambiguous minutes, mapping exclusions and unusable
-rows separately. Counts at different stages are not interchangeable. No
-participant-level rejection records are stored. Refresh logic and limitations
-are in [architecture](architecture.md).
+Routine counts describe processed scope and total tidy output; they are not
+directly comparable in incremental runs. Per-rule losses require focused
+profiling; no participant-level rejection records are stored.
